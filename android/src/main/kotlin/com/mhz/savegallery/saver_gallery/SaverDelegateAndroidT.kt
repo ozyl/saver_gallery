@@ -10,10 +10,12 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
+import android.system.ErrnoException
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
 import com.mhz.savegallery.saver_gallery.utils.MediaStoreUtils.getMIMEType
 import com.mhz.savegallery.saver_gallery.utils.MediaStoreUtils.scanUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -65,7 +67,10 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
 //                }
 
             }
-            val uri = generateUri(extension, filename, relativePath, result) ?: return@launch
+            val storageState = Environment.getExternalStorageState()
+            val inputBytes = image.size.toLong()
+            val uri = generateUri(extension, filename, relativePath, storageState, inputBytes, result)
+                ?: return@launch
             try {
                 context.contentResolver.openOutputStream(uri, "w")?.use {
                     if (extension == "gif") {
@@ -90,23 +95,11 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
                         }
                     }
                     it.flush()
-                    scanUri(context, uri, "image/$extension")
-                    result.success(
-                        SaveResultModel(
-                            uri.toString().isNotEmpty(),
-                            null
-                        ).toHashMap()
-                    )
-                }
-
-            } catch (e: IOException) {
-                e.printStackTrace()
-                result.success(
-                    SaveResultModel(
-                        false,
-                        "Couldn't save the image\n$uri"
-                    ).toHashMap()
-                )
+                } ?: throw IOException("MediaStore did not open an output stream")
+                scanUri(context, uri, "image/$extension")
+                result.success(SaveResultModel(true).toHashMap())
+            } catch (error: IOException) {
+                reportGallerySaveFailure(result, "write", storageState, inputBytes, error = error)
             }
         }
     }
@@ -153,38 +146,22 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
                 return@launch
             }
 
-            val uri = generateUri(extension, filename, relativePath, result) ?: return@launch
+            val storageState = Environment.getExternalStorageState()
+            val inputBytes = file.length()
+            val uri = generateUri(extension, filename, relativePath, storageState, inputBytes, result)
+                ?: return@launch
 
             try {
                 context.contentResolver.openOutputStream(uri, "w")?.use { outputStream ->
-                    val fileInputStream = FileInputStream(path)
-
-                    val buffer = ByteArray(10240)
-                    var count: Int
-                    while (fileInputStream.read(buffer).also { count = it } > 0) {
-                        outputStream.write(buffer, 0, count)
+                    FileInputStream(file).use { inputStream ->
+                        inputStream.copyTo(outputStream, bufferSize = 10240)
                     }
-
                     outputStream.flush()
-                    outputStream.close()
-                    fileInputStream.close()
-                    scanUri(context, uri, mimeType ?: "")
-                    result.success(
-                        SaveResultModel(
-                            uri.toString().isNotEmpty(),
-                            null
-                        ).toHashMap()
-                    )
-                }
-
-            } catch (e: IOException) {
-                e.printStackTrace()
-                result.success(
-                    SaveResultModel(
-                        false,
-                        "Couldn't save the file\n$uri"
-                    ).toHashMap()
-                )
+                } ?: throw IOException("MediaStore did not open an output stream")
+                scanUri(context, uri, mimeType)
+                result.success(SaveResultModel(true).toHashMap())
+            } catch (error: IOException) {
+                reportGallerySaveFailure(result, "write", storageState, inputBytes, error = error)
             }
         }
     }
@@ -232,8 +209,10 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
         extension: String,
         fileName: String,
         relativePath: String,
+        storageState: String,
+        inputBytes: Long,
         result: MethodResult
-    ): Uri? = insertIntoPrimaryVolume(Environment.getExternalStorageState(), result) {
+    ): Uri? = insertIntoPrimaryVolume(storageState, result, inputBytes) {
         val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
         var uri = MediaStore.Images.Media.getContentUri(volume)
 
@@ -249,7 +228,7 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
                 uri = MediaStore.Audio.Media.getContentUri(volume)
             }
         }
-        context.contentResolver.insert(uri, values)!!
+        context.contentResolver.insert(uri, values)
     }
 
     override fun onClose() {
@@ -262,22 +241,54 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
 internal fun insertIntoPrimaryVolume(
     storageState: String,
     result: MethodResult,
-    insert: () -> Uri
+    inputBytes: Long? = null,
+    insert: () -> Uri?
 ): Uri? {
-    if (storageState == Environment.MEDIA_MOUNTED) {
-        try {
-            return insert()
-        } catch (error: IllegalArgumentException) {
-            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
-            // MediaProvider can report a missing volume or wrap a missing path in FileNotFoundException.
-            when (error.message) {
-                "Volume $volume not found",
-                "$volume has no associated path",
-                "java.io.FileNotFoundException: $volume has no associated path" -> Unit
-                else -> throw error
-            }
-        }
+    if (storageState != Environment.MEDIA_MOUNTED) {
+        reportGallerySaveFailure(
+            result, "storage_check", storageState, inputBytes,
+            message = "Primary external storage is not writable"
+        )
+        return null
     }
-    result.error("gallery_volume_unavailable", null, null)
-    return null
+
+    val uri = try {
+        insert()
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: Exception) {
+        reportGallerySaveFailure(result, "insert", storageState, inputBytes, error = error)
+        return null
+    }
+    if (uri == null) {
+        reportGallerySaveFailure(
+            result, "insert", storageState, inputBytes,
+            message = "MediaStore insert returned no URI"
+        )
+    }
+    return uri
+}
+
+private fun reportGallerySaveFailure(
+    result: MethodResult,
+    stage: String,
+    storageState: String,
+    inputBytes: Long?,
+    message: String? = null,
+    error: Exception? = null
+) {
+    val details = mutableMapOf<String, Any>(
+        "stage" to stage,
+        "storage_state" to storageState,
+        "volume" to MediaStore.VOLUME_EXTERNAL_PRIMARY,
+    )
+    inputBytes?.let { details["input_bytes"] = it }
+    val exceptionType = error?.javaClass?.simpleName
+    exceptionType?.let { details["exception_type"] = it }
+    (error?.cause as? ErrnoException)?.let { details["errno"] = it.errno }
+    result.error(
+        "gallery_save_failed",
+        message ?: error?.message?.takeIf { it.isNotBlank() } ?: exceptionType,
+        details
+    )
 }

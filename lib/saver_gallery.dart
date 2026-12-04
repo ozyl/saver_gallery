@@ -9,7 +9,6 @@ import 'package:uuid/uuid.dart';
 
 class SaverGallery {
   static const MethodChannel _channel = MethodChannel('saver_gallery');
-  static const storageUnavailableCode = 'gallery_volume_unavailable';
 
   static var uuid = Uuid();
 
