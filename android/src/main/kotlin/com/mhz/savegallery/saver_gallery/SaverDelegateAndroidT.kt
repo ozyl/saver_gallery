@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Environment
 import android.provider.MediaStore
 import android.text.TextUtils
 import androidx.core.content.ContextCompat
@@ -64,7 +65,7 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
 //                }
 
             }
-            val uri = generateUri(extension, filename, relativePath)
+            val uri = generateUri(extension, filename, relativePath, result) ?: return@launch
             try {
                 context.contentResolver.openOutputStream(uri, "w")?.use {
                     if (extension == "gif") {
@@ -152,7 +153,7 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
                 return@launch
             }
 
-            val uri = generateUri(extension, filename, relativePath)
+            val uri = generateUri(extension, filename, relativePath, result) ?: return@launch
 
             try {
                 context.contentResolver.openOutputStream(uri, "w")?.use { outputStream ->
@@ -227,9 +228,14 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
     }
 
     @SuppressLint("InlinedApi")
-    private fun generateUri(extension: String, fileName: String, relativePath: String): Uri {
-
-        var uri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    private fun generateUri(
+        extension: String,
+        fileName: String,
+        relativePath: String,
+        result: MethodResult
+    ): Uri? = insertIntoPrimaryVolume(Environment.getExternalStorageState(), result) {
+        val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+        var uri = MediaStore.Images.Media.getContentUri(volume)
 
         val values = ContentValues()
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -238,12 +244,12 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
         if (!TextUtils.isEmpty(mimeType)) {
             values.put(MediaStore.Images.Media.MIME_TYPE, mimeType)
             if (mimeType!!.startsWith("video")) {
-                uri = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                uri = MediaStore.Video.Media.getContentUri(volume)
             } else if (mimeType.startsWith("audio")) {
-                uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                uri = MediaStore.Audio.Media.getContentUri(volume)
             }
         }
-        return context.contentResolver.insert(uri, values)!!
+        context.contentResolver.insert(uri, values)!!
     }
 
     override fun onClose() {
@@ -251,4 +257,27 @@ class SaverDelegateAndroidT(context: Context) : SaverDelegate(context) {
         mainScope.cancel()
     }
 
+}
+
+internal fun insertIntoPrimaryVolume(
+    storageState: String,
+    result: MethodResult,
+    insert: () -> Uri
+): Uri? {
+    if (storageState == Environment.MEDIA_MOUNTED) {
+        try {
+            return insert()
+        } catch (error: IllegalArgumentException) {
+            val volume = MediaStore.VOLUME_EXTERNAL_PRIMARY
+            // MediaProvider can report a missing volume or wrap a missing path in FileNotFoundException.
+            when (error.message) {
+                "Volume $volume not found",
+                "$volume has no associated path",
+                "java.io.FileNotFoundException: $volume has no associated path" -> Unit
+                else -> throw error
+            }
+        }
+    }
+    result.error("gallery_volume_unavailable", null, null)
+    return null
 }
